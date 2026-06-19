@@ -1,14 +1,15 @@
 """Compile an AST into a flat NFA program for the Pike VM.
 
-Instructions (tuples, pc-indexed list):
-    ("char", cp)              consume one codepoint == cp
-    ("set", ranges)           consume one codepoint within ranges
-    ("any", dotall)           consume any codepoint (excl. \\n unless dotall)
-    ("split", x, y)           epsilon-fork; x has priority (greedy preference)
-    ("jmp", x)                epsilon jump
-    ("save", slot)            record current input position into capture slot
-    ("assert", kind, ml)      zero-width assertion (^ $ \\b \\B \\A \\z \\Z)
-    ("match",)                accept
+Instructions are tuples whose first element is an integer opcode (see _ops):
+    (CHAR, cp)                consume one codepoint == cp
+    (SET, ranges, fset)       consume a codepoint in ranges (fset: O(1) fast
+                              path for small classes, else None)
+    (ANY, dotall)             consume any codepoint (excl. \\n unless dotall)
+    (SPLIT, x, y)             epsilon-fork; x has priority (greedy preference)
+    (JMP, x)                  epsilon jump
+    (SAVE, slot)              record current input position into a capture slot
+    (ASSERT, kind, ml)        zero-width assertion
+    (MATCH,)                  accept
 
 Greedy vs non-greedy is encoded purely by the order of split targets, so the
 VM stays a plain priority-ordered Thompson simulation - linear in input.
@@ -16,8 +17,23 @@ VM stays a plain priority-ordered Thompson simulation - linear in input.
 from __future__ import annotations
 
 from . import parser as P
+from ._ops import ANY, ASSERT, CHAR, JMP, MATCH, SAVE, SET, SPLIT
 
 __all__ = ["compile_ast"]
+
+_FSET_LIMIT = 512   # build an O(1) codepoint set for classes up to this size
+
+
+def _fset(ranges):
+    total = 0
+    for lo, hi in ranges:
+        total += hi - lo + 1
+        if total > _FSET_LIMIT:
+            return None
+    out = set()
+    for lo, hi in ranges:
+        out.update(range(lo, hi + 1))
+    return frozenset(out)
 
 
 class _Compiler:
@@ -32,36 +48,36 @@ class _Compiler:
         self.prog[pc] = instr
 
     def compile(self, node, ngroups):
-        self.emit(("save", 0))
+        self.emit((SAVE, 0))
         self._c(node)
-        self.emit(("save", 1))
-        self.emit(("match",))
+        self.emit((SAVE, 1))
+        self.emit((MATCH,))
         return self.prog
 
-    # emit code for `node`; falls through to the next instruction on success
     def _c(self, node):
         t = type(node)
         if t is P.Empty:
             return
         if t is P.Lit:
             if len(node.cps) == 1:
-                self.emit(("char", node.cps[0]))
+                self.emit((CHAR, node.cps[0]))
             else:
-                self.emit(("set", tuple((c, c) for c in node.cps)))
+                rs = tuple((c, c) for c in node.cps)
+                self.emit((SET, rs, _fset(rs)))
         elif t is P.Dot:
-            self.emit(("any", node.dotall))
+            self.emit((ANY, node.dotall))
         elif t is P.Class:
-            self.emit(("set", node.ranges))
+            self.emit((SET, node.ranges, _fset(node.ranges)))
         elif t is P.Anchor:
-            self.emit(("assert", node.kind, node.multiline))
+            self.emit((ASSERT, node.kind, node.multiline))
         elif t is P.Concat:
             for it in node.items:
                 self._c(it)
         elif t is P.Group:
             if node.index is not None:
-                self.emit(("save", 2 * node.index))
+                self.emit((SAVE, 2 * node.index))
                 self._c(node.sub)
-                self.emit(("save", 2 * node.index + 1))
+                self.emit((SAVE, 2 * node.index + 1))
             else:
                 self._c(node.sub)
         elif t is P.Alt:
@@ -78,73 +94,61 @@ class _Compiler:
             raise AssertionError("unknown node %r" % t)
 
     def _alt(self, opts):
-        # opt0 | (opt1 | (opt2 | ...)) with priority left-to-right
         jmps = []
         for k, opt in enumerate(opts):
-            last = k == len(opts) - 1
-            if not last:
-                sp = self.emit(("split", None, None))
+            if k != len(opts) - 1:
+                sp = self.emit((SPLIT, None, None))
                 a = len(self.prog)
                 self._c(opt)
-                jmps.append(self.emit(("jmp", None)))
-                b = len(self.prog)
-                self.patch(sp, ("split", a, b))
+                jmps.append(self.emit((JMP, None)))
+                self.patch(sp, (SPLIT, a, len(self.prog)))
             else:
                 self._c(opt)
         end = len(self.prog)
         for j in jmps:
-            self.patch(j, ("jmp", end))
+            self.patch(j, (JMP, end))
 
     def _star(self, sub, greedy):
-        # Compile e* as (e+)? rather than a bare loop. With a plain loop the
-        # exit branch is taken before the body's `save` instructions run, so a
-        # nullable body (e.g. a capturing group that can match empty) would
-        # never record its empty capture. Routing through e+ runs the body's
-        # captures once before the optional exit - matching RE2's submatches.
-        sp = self.emit(("split", None, None))
+        # e* compiled as (e+)? so a nullable body still runs its captures once
+        # before the optional exit - matching RE2's submatch semantics.
+        sp = self.emit((SPLIT, None, None))
         plus = len(self.prog)
         self._plus(sub, greedy)
         exit_ = len(self.prog)
-        self.patch(sp, ("split", plus, exit_) if greedy
-                   else ("split", exit_, plus))
+        self.patch(sp, (SPLIT, plus, exit_) if greedy else (SPLIT, exit_, plus))
 
     def _plus(self, sub, greedy):
         body = len(self.prog)
         self._c(sub)
-        sp = self.emit(("split", None, None))
+        sp = self.emit((SPLIT, None, None))
         exit_ = len(self.prog)
-        self.patch(sp, ("split", body, exit_) if greedy else ("split", exit_, body))
+        self.patch(sp, (SPLIT, body, exit_) if greedy else (SPLIT, exit_, body))
 
     def _quest(self, sub, greedy):
-        sp = self.emit(("split", None, None))
+        sp = self.emit((SPLIT, None, None))
         body = len(self.prog)
         self._c(sub)
         exit_ = len(self.prog)
-        self.patch(sp, ("split", body, exit_) if greedy else ("split", exit_, body))
+        self.patch(sp, (SPLIT, body, exit_) if greedy else (SPLIT, exit_, body))
 
     def _repeat(self, node):
         lo, hi = node.lo, node.hi
         for _ in range(lo):
             self._c(node.sub)
         if hi is None:
-            if lo == 0:
-                self._star(node.sub, node.greedy)
-            else:
-                self._star(node.sub, node.greedy)
+            self._star(node.sub, node.greedy)
         else:
-            # (hi - lo) nested optionals: sub(sub(...)?)?  to preserve greedy
-            n_opt = hi - lo
-            self._nested_opt(node.sub, n_opt, node.greedy)
+            self._nested_opt(node.sub, hi - lo, node.greedy)
 
     def _nested_opt(self, sub, k, greedy):
         if k <= 0:
             return
-        sp = self.emit(("split", None, None))
+        sp = self.emit((SPLIT, None, None))
         body = len(self.prog)
         self._c(sub)
         self._nested_opt(sub, k - 1, greedy)
         exit_ = len(self.prog)
-        self.patch(sp, ("split", body, exit_) if greedy else ("split", exit_, body))
+        self.patch(sp, (SPLIT, body, exit_) if greedy else (SPLIT, exit_, body))
 
 
 def compile_ast(node, ngroups):
