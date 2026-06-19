@@ -46,11 +46,28 @@ purere2 is the missing one: zero dependencies, zero binaries, runs anywhere
 Python runs — Pyodide/WASM, AWS Lambda, locked-down sandboxes — exactly where
 you most want to run a pattern you don't trust.
 
-The trade-off, stated honestly: on ordinary patterns purere2 is **slower than
-the C-backed `re`** (a pure-Python NFA can't beat a C engine). Its value is
-**safety and portability**, not raw speed — use it where a pattern is
-untrusted, or where a C extension isn't an option, not as a blanket `re`
-replacement.
+Speed, stated honestly. purere2 compiles each pattern to a lazy DFA (built
+on the fly, like RE2's own) so that for a plain recognizer — no capture
+groups, no `^ $ \b` — every character is a memoized table lookup. On common
+patterns this makes it **competitive with, and often faster than, the
+C-backed `google-re2` binding**, because purere2 stays in-process while the
+binding pays Python↔C overhead on every call. It is still **slower than the
+stdlib `re`** (a C engine with no FFI cost) on patterns `re` can handle.
+Capture groups and assertions fall back to a Pike VM, which is slower but
+always linear.
+
+Measured on a 124 KB corpus (`python tools/bench.py`); your numbers will vary:
+
+| pattern | purere2 | stdlib `re` | google-re2 |
+|---|---:|---:|---:|
+| `\w+` (findall) | 31 ms | 2.4 ms | 43 ms |
+| `[a-z_]+[0-9]*` | 25 ms | 1.6 ms | 31 ms |
+| `alpha\|bravo\|…` | 14 ms | 0.7 ms | 9 ms |
+| `(\w+)@(\w+)\.(\w+)` | 74 ms | 3.8 ms | 6 ms |
+
+The point is not to beat `re` — it can't. The point is **safety and
+portability**: run an untrusted or LLM-generated pattern with a guaranteed
+linear-time bound, anywhere Python runs, with no C extension.
 
 ## Verified against the real RE2
 

@@ -19,7 +19,7 @@ from .compiler import compile_ast
 from .parser import Anchor, Concat, RegexError, parse
 from .pikevm import Program
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 __all__ = ["compile", "search", "match", "fullmatch", "finditer", "findall",
            "sub", "subn", "split", "escape", "Pattern", "Match", "RegexError",
            "error", "I", "IGNORECASE", "M", "MULTILINE", "S", "DOTALL"]
